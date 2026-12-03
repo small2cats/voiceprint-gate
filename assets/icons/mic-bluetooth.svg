@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <!-- Studio Mic Capsule -->
+  <rect x="16" y="5" width="14" height="22" rx="7" fill="#e6e9ef" stroke="#1e1e2e" stroke-width="2.5"/>
+  <!-- Grille lines -->
+  <line x1="19" y1="12" x2="27" y2="12" stroke="#585b70" stroke-width="2" stroke-linecap="round"/>
+  <line x1="19" y1="16.5" x2="27" y2="16.5" stroke="#585b70" stroke-width="2" stroke-linecap="round"/>
+  <line x1="19" y1="21" x2="27" y2="21" stroke="#585b70" stroke-width="2" stroke-linecap="round"/>
+  <!-- Cradle & Stand -->
+  <path d="M11 20 C11 28.5 16.5 33.5 23 33.5 C29.5 33.5 35 28.5 35 20" fill="none" stroke="#e6e9ef" stroke-width="3" stroke-linecap="round"/>
+  <line x1="23" y1="33.5" x2="23" y2="41" stroke="#e6e9ef" stroke-width="3" stroke-linecap="round"/>
+  <line x1="15" y1="41" x2="31" y2="41" stroke="#e6e9ef" stroke-width="3" stroke-linecap="round"/>
+  <!-- Status Badge: JABRA BLUETOOTH MIC (Electric Blue) -->
+  <circle cx="36" cy="36" r="10.5" fill="#2563eb" stroke="#ffffff" stroke-width="2.2"/>
+  <path d="M33.2 33.2 L39.2 38.6 L36 41.6 L36 30.4 L39.2 33.4 L33.2 38.8" fill="none" stroke="#ffffff" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,22 @@
+name: Build & Syntax Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc ladspa-sdk
+
+      - name: Compile LADSPA plugin
+        run: make
+
+      - name: Check Python syntax
+        run: python3 -m py_compile daemon/vp_core.py daemon/voiceprint_daemon.py bin/mic-tune bin/mic-switcher-indicator

@@ -1,0 +1,7 @@
+*.so
+*.o
+__pycache__/
+*.py[cod]
+models/*.onnx
+voiceprint.npz
+.DS_Store

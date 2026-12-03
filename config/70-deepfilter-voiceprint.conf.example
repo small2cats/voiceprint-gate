@@ -1,0 +1,139 @@
+# PipeWire filter-chain configuration for DeepFilterNet3 + Voiceprint Gate
+# Install to: ~/.config/pipewire/pipewire.conf.d/70-deepfilter.conf
+# Replace __HOME__ with your $HOME directory (done automatically by scripts/install.sh)
+
+context.modules = [
+  {
+    name = libpipewire-module-filter-chain
+    flags = [ nofail ]
+    args = {
+      node.description = "DeepFilter AI Noise-Canceling Microphone"
+      media.name       = "DeepFilter AI Noise-Canceling Microphone"
+      audio.rate       = 48000
+      filter.graph = {
+        nodes = [
+          {
+            type    = builtin
+            name    = hpf
+            label   = bq_highpass
+            control = {
+              "Freq" = 90.0
+              "Q"    = 0.707
+            }
+          }
+          {
+            type   = ladspa
+            name   = DeepFilter
+            plugin = /usr/lib/ladspa/libdeep_filter_ladspa.so
+            label  = deep_filter_mono
+            control = {
+              "Attenuation Limit (dB)"       = 100.0
+              "Post Filter Beta"             = 0.02000000
+              "Min Processing Buffer (frames)" = 0.0
+            }
+          }
+          {
+            type   = ladspa
+            name   = vp_gate
+            plugin = __HOME__/.local/lib/ladspa/libvp_gate_ladspa.so
+            label  = vp_gate_mono
+            control = {
+              "Lookahead (ms)" = 240.0
+              "Enabled"        = 1.0
+            }
+          }
+          {
+            type   = lv2
+            name   = gate
+            plugin = "http://lsp-plug.in/plugins/lv2/gate_mono"
+            control = {
+              "enabled" = 1.0
+              "scm"     = 1.0
+              "scr"     = 10.0
+              "shpm"    = 2.0
+              "shpf"    = 120.0
+              "slpm"    = 2.0
+              "slpf"    = 4500.0
+              "gh"      = 1.0
+              "gt"      = 0.01000000
+              "gz"      = 0.50118
+              "ht"      = 0.39810717
+              "hz"      = 0.50118
+              "at"      = 5.0
+              "hold"    = 200.0
+              "rt"      = 250.0
+              "gr"      = 0.001
+            }
+          }
+          {
+            type   = lv2
+            name   = comp
+            plugin = "http://lsp-plug.in/plugins/lv2/compressor_mono"
+            control = {
+              "enabled" = 1.0
+              "cm"      = 0.0
+              "scm"     = 1.0
+              "al"      = 0.07943282
+              "cr"      = 3.5
+              "kn"      = 0.50118
+              "at"      = 10.0
+              "rt"      = 150.0
+              "mk"      = 1.99526231
+            }
+          }
+          {
+            type   = lv2
+            name   = limiter
+            plugin = "http://lsp-plug.in/plugins/lv2/limiter_mono"
+            control = {
+              "enabled" = 1.0
+              "mode"    = 0.0
+              "alr"     = 1.0
+              "boost"   = 0.0
+              "th"      = 0.84139514
+              "lk"      = 5.0
+              "at"      = 5.0
+              "rt"      = 50.0
+            }
+          }
+          {
+            type  = builtin
+            name  = copyOL
+            label = copy
+          }
+          {
+            type  = builtin
+            name  = copyOR
+            label = copy
+          }
+        ]
+        links = [
+          { output = "hpf:Out"            input = "DeepFilter:Audio In" }
+          { output = "DeepFilter:Audio Out" input = "vp_gate:Audio In" }
+          { output = "vp_gate:Audio Out"    input = "gate:in" }
+          { output = "gate:out"           input = "comp:in" }
+          { output = "comp:out"           input = "limiter:in" }
+          { output = "limiter:out"        input = "copyOL:In" }
+          { output = "limiter:out"        input = "copyOR:In" }
+        ]
+        inputs  = [ "hpf:In" ]
+        outputs = [ "copyOL:Out" "copyOR:Out" ]
+      }
+      capture.props = {
+        node.name      = "input.deepfilter"
+        audio.channels = 1
+        audio.position = [ MONO ]
+        node.passive   = true
+      }
+      playback.props = {
+        node.name               = "source.deepfilter"
+        media.class             = Audio/Source
+        audio.channels          = 2
+        audio.position          = [ FL FR ]
+        filter.smart            = true
+        filter.smart.name       = "deepfilter-voice-clean"
+        filter.smart.targetable = true
+      }
+    }
+  }
+]

@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""CLI calibration, enrollment, and control helper for PipeWire DeepFilter + Voiceprint Gate."""
+
+import argparse
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+import wave
+
+sys.path.insert(0, os.path.expanduser("~/.local/share/voiceprint-gate"))
+
+CONF_PATH = os.path.expanduser("~/.config/pipewire/pipewire.conf.d/70-deepfilter.conf")
+
+PRESETS = {
+    "normal": {"open_db": -36.0, "close_db": -44.0, "beta": 0.02},
+    "noisy": {"open_db": -30.0, "close_db": -38.0, "beta": 0.02},
+    "aggressive": {"open_db": -24.0, "close_db": -32.0, "beta": 0.03},
+}
+
+
+def run(cmd, check=True):
+    return subprocess.run(cmd, capture_output=True, text=True, check=check)
+
+
+def db_to_lin(db: float) -> float:
+    return 10.0 ** (db / 20.0)
+
+
+def lin_to_db(lin: float) -> float:
+    return 20.0 * math.log10(lin) if lin > 1e-9 else -180.0
+
+
+def get_pw_dump():
+    return json.loads(run(["pw-dump"]).stdout)
+
+
+def find_node(dump, node_name):
+    for obj in dump:
+        props = obj.get("info", {}).get("props", {})
+        if props.get("node.name") == node_name:
+            return obj
+    return None
+
+
+def extract_filter_params(node):
+    out = {}
+    for block in node.get("info", {}).get("params", {}).get("Props", []):
+        plist = block.get("params")
+        if isinstance(plist, list):
+            for i in range(0, len(plist) - 1, 2):
+                out[plist[i]] = plist[i + 1]
+    return out
+
+
+def set_filter_params(node_id: int, kv_pairs: list):
+    items = [f'"{k}" {v:.8f}' if isinstance(v, float) else f'"{k}" {v}' for k, v in kv_pairs]
+    payload = "{ params = [ " + " ".join(items) + " ] }"
+    run(["pw-cli", "set-param", str(node_id), "Props", payload])
+
+
+def update_conf_values(updates: dict):
+    with open(CONF_PATH, "r", encoding="utf-8") as f:
+        text = f.read()
+    for key, val in updates.items():
+        pattern = rf'("{re.escape(key)}"\s*=\s*)([0-9.\-]+)'
+        rep = rf"\g<1>{val:.8f}" if abs(val) < 1 else rf"\g<1>{val:.4f}"
+        new_text, n = re.subn(pattern, rep, text, count=1)
+        if n == 0:
+            raise RuntimeError(f"Could not find key {key!r} in {CONF_PATH}")
+        text = new_text
+    with open(CONF_PATH, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def get_pw_links():
+    return run(["pw-link", "-l"], check=False).stdout
+
+
+def get_input_deepfilter_source(links_text: str):
+    lines = links_text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("input.deepfilter:input_"):
+            if i + 1 < len(lines) and "|<-" in lines[i + 1]:
+                src = lines[i + 1].split("|<-", 1)[1].strip()
+                return src.rsplit(":", 1)[0]
+    return None
+
+
+def analyze_wav(path: str):
+    with wave.open(path, "rb") as w:
+        nch = w.getnchannels()
+        nf = w.getnframes()
+        raw = w.readframes(nf)
+    if not raw:
+        return -120.0, -120.0
+    samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+    mono = samples[0::nch] if nch > 1 else samples
+    if not mono:
+        return -120.0, -120.0
+    rms = math.sqrt(sum(x * x for x in mono) / len(mono)) / 32768.0
+    peak = max(abs(x) for x in mono) / 32768.0
+    return lin_to_db(rms), lin_to_db(peak)
+
+
+def apply_gate(open_db: float, close_db: float, beta: float | None = None):
+    if close_db > open_db:
+        raise ValueError(f"close_dB ({close_db}) must be <= open_dB ({open_db})")
+    if not (-85.0 <= open_db <= 0.0):
+        raise ValueError("open_dB must be between -85 and 0")
+    dump = get_pw_dump()
+    in_node = find_node(dump, "input.deepfilter")
+    if not in_node:
+        raise RuntimeError("input.deepfilter node not found in PipeWire")
+    gt = db_to_lin(open_db)
+    ht = db_to_lin(close_db - open_db)
+    kv = [("gate:gt", gt), ("gate:ht", ht)]
+    conf_updates = {"gt": gt, "ht": ht}
+    if beta is not None:
+        kv.append(("DeepFilter:Post Filter Beta", float(beta)))
+        conf_updates["Post Filter Beta"] = float(beta)
+    set_filter_params(in_node["id"], kv)
+    update_conf_values(conf_updates)
+    msg = f"Updated gate: open = {open_db:.1f} dB (gt={gt:.6f}), close = {close_db:.1f} dB (ht={ht:.6f})"
+    if beta is not None:
+        msg += f", post_filter_beta = {beta:.3f}"
+    print(msg)
+
+
+def cmd_status(_args):
+    import numpy as np
+    from vp_core import VOICEPRINT_PATH, ensure_config, open_shm
+
+    dump = get_pw_dump()
+    links = get_pw_links()
+    in_node = find_node(dump, "input.deepfilter")
+    src_node = find_node(dump, "source.deepfilter")
+    ee_sink = find_node(dump, "easyeffects_sink")
+
+    def_src = run(["pactl", "get-default-source"], check=False).stdout.strip()
+    upstream = get_input_deepfilter_source(links)
+
+    print("=== PipeWire Voice Isolation Status ===")
+    print(f"Default physical source : {def_src or 'unknown'}")
+    print(f"Filter upstream mic     : {upstream or 'not linked (idle/suspended until stream opens)'}")
+    print(f"input.deepfilter node   : {in_node['id'] if in_node else 'MISSING'} ({in_node['info']['state'] if in_node else '-'})")
+    print(f"source.deepfilter node  : {src_node['id'] if src_node else 'MISSING'} ({src_node['info']['state'] if src_node else '-'})")
+    print(f"EasyEffects speaker EQ  : {'active (' + ee_sink['info']['state'] + ')' if ee_sink else 'not running'}")
+
+    if in_node:
+        params = extract_filter_params(in_node)
+        gt = params.get("gate:gt")
+        ht = params.get("gate:ht")
+        atten = params.get("DeepFilter:Attenuation Limit (dB)")
+        beta = params.get("DeepFilter:Post Filter Beta")
+        hpf_f = params.get("hpf:Freq")
+        vp_look = params.get("vp_gate:Lookahead (ms)")
+        vp_en = params.get("vp_gate:Enabled")
+        if gt is not None and ht is not None:
+            open_db = lin_to_db(gt)
+            close_db = open_db + lin_to_db(ht)
+            print(f"LSP Gate thresholds     : open = {open_db:.1f} dB, close = {close_db:.1f} dB")
+        print(f"DeepFilterNet3          : atten = {atten} dB, post_filter_beta = {beta}")
+        print(f"High-pass filter        : {hpf_f} Hz")
+        print(f"LADSPA vp_gate          : enabled={vp_en}, lookahead={vp_look} ms")
+
+    svc_state = run(["systemctl", "--user", "is-active", "voiceprint-gate.service"], check=False).stdout.strip()
+    cfg = ensure_config()
+    print(f"Voiceprint daemon       : {svc_state}")
+    if os.path.exists(VOICEPRINT_PATH):
+        vp = np.load(VOICEPRINT_PATH)
+        n_emb = len(vp["embeddings"])
+        f0_info = f"p10={float(vp['f0_p10']):.0f} / p50={float(vp['f0_p50']):.0f} / p95={float(vp['f0_p95']):.0f} Hz"
+        print(f"Enrolled voiceprint     : Yes ({n_emb} segments, F0 {f0_info})")
+    else:
+        print("Enrolled voiceprint     : No (run 'mic-enroll' to enroll your voice)")
+    mode_lbl = "ACTIVE" if (cfg.get("enabled") and os.path.exists(VOICEPRINT_PATH)) else "PASSTHROUGH"
+    print(
+        f"Voiceprint config       : {mode_lbl} | open={cfg['open_threshold']:.2f}, "
+        f"close={cfg['close_threshold']:.2f}, vad={cfg['vad_threshold']:.2f}, "
+        f"hold={cfg['hold_ms']} ms, pitch_guard={cfg['pitch_guard']}"
+    )
+    shm_h = open_shm()
+    if shm_h is not None:
+        shm = shm_h.shm
+        print(
+            f"Voiceprint live shm     : mode={shm.gate_mode} ({'gating' if shm.gate_mode else 'passthrough'}), "
+            f"open={shm.gate_open}, last_vad={shm.last_vad:.2f}, last_sim={shm.last_sim:.2f}, last_f0={shm.last_f0:.0f} Hz"
+        )
+        shm = None
+        shm_h.close()
+
+    amix = run(["amixer", "-c", "0", "sget", "Internal Mic Boost"], check=False).stdout
+    amix_cap = run(["amixer", "-c", "0", "sget", "Capture"], check=False).stdout
+    boost_line = next((l.strip() for l in amix.splitlines() if "Front Left:" in l), "n/a")
+    cap_line = next((l.strip() for l in amix_cap.splitlines() if "Front Left:" in l), "n/a")
+    print(f"ALSA Internal Mic Boost : {boost_line}")
+    print(f"ALSA Capture Gain       : {cap_line}")
+
+    j = run(
+        ["journalctl", "--user", "-u", "pipewire", "-u", "wireplumber", "-u", "voiceprint-gate", "--since", "5 minutes ago", "--no-pager"],
+        check=False,
+    ).stdout
+    bad = [l for l in j.splitlines() if any(k in l.lower() for k in ("out of buffers", "possible clipping", "failed to load", "traceback"))]
+    print(f"Audio/daemon issues (5m): {len(bad)}")
+    for l in bad[-5:]:
+        print(f"  {l}")
+
+
+def cmd_gate(args):
+    open_db = float(args.open_db)
+    close_db = float(args.close_db) if args.close_db is not None else open_db - 8.0
+    apply_gate(open_db, close_db)
+
+
+def cmd_preset(args):
+    p = PRESETS[args.name]
+    apply_gate(p["open_db"], p["close_db"], beta=p["beta"])
+    print(f"Applied preset '{args.name}'.")
+
+
+def record_pair(raw_target: str, duration: float, raw_wav: str, clean_wav: str):
+    p1 = subprocess.Popen(
+        ["pw-record", f"--target={raw_target}", "--rate=48000", "--channels=2", raw_wav],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    p2 = subprocess.Popen(
+        ["pw-record", "--target=source.deepfilter", "--rate=48000", "--channels=2", clean_wav],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(duration)
+    p1.terminate()
+    p2.terminate()
+    p1.wait(timeout=3)
+    p2.wait(timeout=3)
+
+
+def cmd_calibrate(_args):
+    from vp_core import detect_internal_source, ensure_config, save_config
+
+    cfg = ensure_config()
+    was_enabled = bool(cfg.get("enabled", True))
+    if was_enabled:
+        cfg["enabled"] = False
+        save_config(cfg)
+        time.sleep(0.35)
+
+    try:
+        internal_mic = detect_internal_source(cfg)
+        raw_target = run(["pactl", "get-default-source"], check=False).stdout.strip() or internal_mic
+        if raw_target == "source.deepfilter":
+            raw_target = internal_mic
+
+        print(f"Calibrating using physical source: {raw_target}")
+        print("\n[1/2] Stay QUIET (let fan / room noise play) for 4 seconds...")
+        time.sleep(0.8)
+        record_pair(raw_target, 4.0, "/tmp/mic-cal-noise-raw.wav", "/tmp/mic-cal-noise-clean.wav")
+        n_raw_rms, n_raw_pk = analyze_wav("/tmp/mic-cal-noise-raw.wav")
+        n_cln_rms, n_cln_pk = analyze_wav("/tmp/mic-cal-noise-clean.wav")
+
+        print("\n[2/2] Speak normally at your normal mic distance for 4 seconds...")
+        time.sleep(0.5)
+        record_pair(raw_target, 4.0, "/tmp/mic-test-raw.wav", "/tmp/mic-test-clean.wav")
+        s_raw_rms, s_raw_pk = analyze_wav("/tmp/mic-test-raw.wav")
+        s_cln_rms, s_cln_pk = analyze_wav("/tmp/mic-test-clean.wav")
+
+        for p in ("/tmp/mic-cal-noise-raw.wav", "/tmp/mic-cal-noise-clean.wav"):
+            if os.path.exists(p):
+                os.remove(p)
+
+        print("\n=== Calibration Results ===")
+        print(f"Room noise  -> Raw: RMS={n_raw_rms:.1f} dB, Peak={n_raw_pk:.1f} dB | Filtered: RMS={n_cln_rms:.1f} dB, Peak={n_cln_pk:.1f} dB")
+        print(f"Your voice  -> Raw: RMS={s_raw_rms:.1f} dB, Peak={s_raw_pk:.1f} dB | Filtered: RMS={s_cln_rms:.1f} dB, Peak={s_cln_pk:.1f} dB")
+        print("Saved playback samples: /tmp/mic-test-raw.wav and /tmp/mic-test-clean.wav")
+
+        rec_open = round(max(-42.0, min(-20.0, max(n_raw_rms + 6.0, s_raw_rms - 10.0))), 1)
+        rec_close = round(rec_open - 8.0, 1)
+        print(f"\nRecommended gate: open = {rec_open:.1f} dB, close = {rec_close:.1f} dB")
+        ans = input("Apply recommended gate settings now? [y/N]: ").strip().lower()
+        if ans in ("y", "yes"):
+            apply_gate(rec_open, rec_close)
+    finally:
+        if was_enabled:
+            cfg["enabled"] = True
+            save_config(cfg)
+
+
+def cmd_enroll(args):
+    import numpy as np
+    from vp_core import VOICEPRINT_PATH, SileroVAD, SpeakerVerifier, ensure_config, estimate_f0_hz, save_config
+
+    cfg = ensure_config()
+    cfg["enabled"] = False
+    save_config(cfg)
+    apply_gate(-42.0, -50.0)
+    time.sleep(0.35)
+
+    wav_path = "/tmp/mic-enroll.wav"
+    print("=== Voiceprint Enrollment (20 seconds) ===")
+    print("Keep the room quiet while enrolling. Speak naturally across different tones:")
+    print("  0-8s  : Normal conversational voice (like on a Teams call)")
+    print("  8-14s : Slightly louder / emphatic voice")
+    print("  14-20s: Relaxed / softer voice")
+    input("\nPress Enter to start 20s recording...")
+
+    proc = subprocess.Popen(
+        ["pw-record", "--target=source.deepfilter", "--rate=16000", "--channels=1", "--format=s16", wav_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for sec in range(20, 0, -1):
+            phase = "Normal voice" if sec > 12 else ("Louder/emphatic" if sec > 6 else "Softer/relaxed")
+            print(f"\rRecording... {sec:2d}s remaining ({phase})   ", end="", flush=True)
+            time.sleep(1.0)
+        print("\rRecording complete! Analyzing speech...                  ")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=3)
+
+    with wave.open(wav_path, "rb") as w:
+        raw = w.readframes(w.getnframes())
+    if os.path.exists(wav_path):
+        os.remove(wav_path)
+
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    vad = SileroVAD()
+    voiced_chunks = []
+    for i in range(0, len(samples) - 512 + 1, 512):
+        c = samples[i : i + 512]
+        if vad(c) >= 0.45:
+            voiced_chunks.append(c)
+
+    if len(voiced_chunks) < 40:
+        print("Error: Not enough voiced speech detected (<1.3s). Please try again speaking continuously.", file=sys.stderr)
+        sys.exit(1)
+
+    speech = np.concatenate(voiced_chunks)
+    sv = SpeakerVerifier()
+    win = 24000 if len(speech) >= 48000 else 16000
+    hop = win // 2
+    embs = []
+    f0s = []
+    for start in range(0, len(speech) - win + 1, hop):
+        seg = speech[start : start + win]
+        embs.append(sv.extract_embedding(seg))
+        f0 = estimate_f0_hz(seg)
+        if f0 > 0.0:
+            f0s.append(f0)
+
+    if len(embs) < 3:
+        print("Error: Too few speech windows extracted. Please speak a bit longer.", file=sys.stderr)
+        sys.exit(1)
+
+    new_embs = np.stack(embs).astype(np.float32)
+    if args.append and os.path.exists(VOICEPRINT_PATH):
+        prev = np.load(VOICEPRINT_PATH)
+        all_embs = np.concatenate([prev["embeddings"].astype(np.float32), new_embs], axis=0)
+        all_f0 = np.concatenate([prev["f0_samples"].astype(np.float32), np.array(f0s, dtype=np.float32)]) if "f0_samples" in prev else np.array(f0s, dtype=np.float32)
+    else:
+        all_embs = new_embs
+        all_f0 = np.array(f0s, dtype=np.float32)
+
+    centroid = all_embs.mean(axis=0)
+    centroid /= max(float(np.linalg.norm(centroid)), 1e-9)
+
+    sims = all_embs @ centroid
+    if len(all_f0) >= 3:
+        f0_p10, f0_p50, f0_p95 = [float(x) for x in np.percentile(all_f0, [10, 50, 95])]
+    else:
+        f0_p10 = f0_p50 = f0_p95 = 0.0
+
+    os.makedirs(os.path.dirname(VOICEPRINT_PATH), exist_ok=True)
+    np.savez(
+        VOICEPRINT_PATH,
+        embeddings=all_embs,
+        centroid=centroid.astype(np.float32),
+        f0_samples=all_f0,
+        f0_p10=np.float32(f0_p10),
+        f0_p50=np.float32(f0_p50),
+        f0_p95=np.float32(f0_p95),
+    )
+    os.chmod(VOICEPRINT_PATH, 0o600)
+
+    # Soften LSP gate so Voiceprint Gate handles rejection without chopping soft words
+    apply_gate(-40.0, -48.0)
+    cfg["enabled"] = True
+    save_config(cfg)
+
+    print(f"\nEnrollment saved to {VOICEPRINT_PATH}")
+    print(f"  Segments        : {len(all_embs)} (self-consistency mean={float(np.mean(sims)):.3f}, min={float(np.min(sims)):.3f})")
+    print(f"  Pitch range (F0): p10={f0_p10:.0f} Hz, median={f0_p50:.0f} Hz, p95={f0_p95:.0f} Hz")
+    print("Voiceprint Gate is now ACTIVE! Test it live with: mic-tune monitor")
+
+
+def cmd_voiceprint(args):
+    from vp_core import VOICEPRINT_PATH, ensure_config, save_config
+
+    cfg = ensure_config()
+    if args.action == "on":
+        if not os.path.exists(VOICEPRINT_PATH):
+            print("No voiceprint enrolled yet. Run 'mic-enroll' first.", file=sys.stderr)
+            sys.exit(1)
+        cfg["enabled"] = True
+        save_config(cfg)
+        apply_gate(-40.0, -48.0)
+        print("Voiceprint Gate ENABLED (LSP loudness gate set to -40/-48 dB).")
+    elif args.action == "off":
+        cfg["enabled"] = False
+        save_config(cfg)
+        p = PRESETS["noisy"]
+        apply_gate(p["open_db"], p["close_db"], beta=p["beta"])
+        print("Voiceprint Gate DISABLED (passthrough; restored 'noisy' LSP gate -30/-38 dB).")
+    elif args.action == "threshold":
+        if args.value is None or not (0.10 <= args.value <= 0.90):
+            print("Provide a threshold between 0.10 and 0.90 (e.g. mic-tune voiceprint threshold 0.50).", file=sys.stderr)
+            sys.exit(1)
+        cfg["open_threshold"] = round(float(args.value), 3)
+        cfg["close_threshold"] = round(max(0.10, float(args.value) - 0.10), 3)
+        save_config(cfg)
+        print(f"Updated Voiceprint thresholds: open={cfg['open_threshold']:.2f}, close={cfg['close_threshold']:.2f}")
+
+
+def cmd_monitor(_args):
+    from vp_core import ensure_config, open_shm
+
+    cfg = ensure_config()
+    keeper = subprocess.Popen(
+        ["pw-record", "--target=source.deepfilter", "--rate=48000", "--channels=2", "/dev/null"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print("Monitoring Voiceprint Gate live (press Ctrl+C to stop)...")
+    try:
+        shm_h = None
+        while shm_h is None:
+            shm_h = open_shm()
+            if shm_h is None:
+                time.sleep(0.1)
+        shm = shm_h.shm
+        try:
+            while True:
+                state = "OPEN  " if shm.gate_open else "CLOSED"
+                mode = "ACTIVE" if shm.gate_mode else "BYPASS"
+                print(
+                    f"\r[{mode}] VAD={shm.last_vad:.2f} | Sim={shm.last_sim:.2f} (open>={cfg['open_threshold']:.2f}) | "
+                    f"F0={shm.last_f0:3.0f} Hz | Gate={state}   ",
+                    end="",
+                    flush=True,
+                )
+                time.sleep(0.1)
+        finally:
+            shm = None
+            shm_h.close()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        keeper.terminate()
+        keeper.wait(timeout=3)
+
+
+def find_bt_card():
+    res = run(["pactl", "-f", "json", "list", "cards"], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        for c in json.loads(res.stdout):
+            name = c.get("name", "")
+            if name.startswith("bluez_card."):
+                return name, list(c.get("profiles", {}).keys())
+    return None, []
+
+
+def cmd_bt_call(_args):
+    card, profiles = find_bt_card()
+    if not card:
+        print("No connected Bluetooth audio card found.", file=sys.stderr)
+        sys.exit(1)
+    chosen = next((p for p in ("headset-head-unit-msbc", "headset-head-unit", "headset-head-unit-cvsd") if p in profiles), None)
+    if not chosen:
+        print(f"No headset HFP profile available on {card}: {profiles}", file=sys.stderr)
+        sys.exit(1)
+    run(["pactl", "set-card-profile", card, chosen])
+    time.sleep(1.0)
+    sources = run(["pactl", "list", "short", "sources"]).stdout.splitlines()
+    bt_src = next((line.split("\t")[1] for line in sources if "bluez_input." in line), None)
+    if bt_src:
+        run(["pactl", "set-default-source", bt_src])
+        print(f"Switched {card} to '{chosen}' and default physical source to '{bt_src}'.")
+    else:
+        print(f"Switched {card} to '{chosen}', but no bluez_input source appeared yet.")
+
+
+def cmd_bt_music(_args):
+    from vp_core import detect_internal_source, ensure_config
+
+    internal_mic = detect_internal_source(ensure_config())
+    card, profiles = find_bt_card()
+    if not card:
+        print("No connected Bluetooth audio card found.", file=sys.stderr)
+        sys.exit(1)
+    chosen = next((p for p in ("a2dp-sink-aac", "a2dp-sink", "a2dp-sink-sbc_xq", "a2dp-sink-sbc") if p in profiles), None)
+    if not chosen:
+        chosen = next((p for p in profiles if p.startswith("a2dp-sink")), None)
+    if not chosen:
+        print(f"No A2DP profile available on {card}: {profiles}", file=sys.stderr)
+        sys.exit(1)
+    run(["pactl", "set-card-profile", card, chosen])
+    time.sleep(1.0)
+    if internal_mic and not internal_mic.startswith("@"):
+        run(["pactl", "set-default-source", internal_mic], check=False)
+    print(f"Switched {card} to '{chosen}' and restored default physical source to '{internal_mic}'.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Tune and manage PipeWire DeepFilter + Voiceprint Gate.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show active mic routing, filter parameters, voiceprint state, and health")
+
+    p_gate = sub.add_parser("gate", help="Set LSP gate open/close thresholds in dBFS (live + persistent)")
+    p_gate.add_argument("open_db", type=float, help="Gate open threshold in dBFS (e.g. -30)")
+    p_gate.add_argument("close_db", type=float, nargs="?", help="Gate close threshold in dBFS (default: open - 8)")
+
+    p_preset = sub.add_parser("preset", help="Apply a tuned LSP noise gate preset")
+    p_preset.add_argument("name", choices=sorted(PRESETS.keys()), help="Preset name")
+
+    sub.add_parser("calibrate", help="Run interactive 8-second noise/speech calibration")
+
+    p_en = sub.add_parser("enroll", help="Enroll your voiceprint (20s guided capture)")
+    p_en.add_argument("--append", action="store_true", help="Add samples to existing voiceprint (e.g. for another mic/headset)")
+
+    p_vp = sub.add_parser("voiceprint", help="Enable, disable, or tune the AI voiceprint gate")
+    p_vp.add_argument("action", choices=["on", "off", "threshold"], help="Action")
+    p_vp.add_argument("value", type=float, nargs="?", help="Similarity threshold (0.10..0.90) for 'threshold'")
+
+    sub.add_parser("monitor", help="Live 10 Hz display of VAD, voiceprint similarity, F0 pitch, and gate state")
+    sub.add_parser("bt-call", help="Switch Bluetooth headset to HFP mic mode and route through filter")
+    sub.add_parser("bt-music", help="Switch Bluetooth headset back to high-quality A2DP and restore laptop mic")
+
+    args = parser.parse_args()
+    handlers = {
+        "status": cmd_status,
+        "gate": cmd_gate,
+        "preset": cmd_preset,
+        "calibrate": cmd_calibrate,
+        "enroll": cmd_enroll,
+        "voiceprint": cmd_voiceprint,
+        "monitor": cmd_monitor,
+        "bt-call": cmd_bt_call,
+        "bt-music": cmd_bt_music,
+    }
+    handlers[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

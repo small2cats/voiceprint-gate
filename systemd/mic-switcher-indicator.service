@@ -1,0 +1,13 @@
+[Unit]
+Description=DeepFilter AI Microphone Topbar Switcher
+After=plasma-workspace.target graphical-session.target pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mic-switcher-indicator
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
